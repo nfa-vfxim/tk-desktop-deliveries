@@ -161,7 +161,7 @@ class DeliveryModel:
             for shot in self.shotgrid_connection.find(
                 "Shot",
                 [project_filter],
-                ["code", "sg_sequence", "sg_status_list", "image"],
+                ["code", "sg_sequence", "sg_status_list", "image", "sg_cut_in", "sg_cut_out"],
             )
             if shot.get("sg_status_list") not in hidden_statuses
             and status_names.get(shot.get("sg_status_list"), "").strip().lower() != "omit"
@@ -228,8 +228,13 @@ class DeliveryModel:
                 "thumbnail_url": sg_shot.get("image"),
                 "thumbnail_key": f"shot_{sg_shot['id']}",
                 "project_code": project_code,
+                # Frame range to deliver: the shot's Cut In/Cut Out when both
+                # are filled in, otherwise the latest version's range.
                 "first_frame": None,
                 "last_frame": None,
+                "cut_in": sg_shot.get("sg_cut_in"),
+                "cut_out": sg_shot.get("sg_cut_out"),
+                "uses_cut_range": False,
                 "sequence_path": None,
                 "version_number": None,
                 "version_name": None,
@@ -249,8 +254,13 @@ class DeliveryModel:
                 continue
 
             shot["version_name"] = version.get("code")
-            shot["first_frame"] = version.get("sg_first_frame")
-            shot["last_frame"] = version.get("sg_last_frame")
+            if _valid_range(shot["cut_in"], shot["cut_out"]):
+                shot["first_frame"] = shot["cut_in"]
+                shot["last_frame"] = shot["cut_out"]
+                shot["uses_cut_range"] = True
+            else:
+                shot["first_frame"] = version.get("sg_first_frame")
+                shot["last_frame"] = version.get("sg_last_frame")
             if version.get("image"):
                 # Thumbnail of the version that gets delivered.
                 shot["thumbnail_url"] = version["image"]
@@ -337,6 +347,24 @@ class DeliveryModel:
 
         first, last = shot["first_frame"], shot["last_frame"]
         disk_range = f"{frames[0]}-{frames[-1]}"
+
+        if shot.get("uses_cut_range"):
+            # Deliver only Cut In - Cut Out; frames outside it stay behind.
+            wanted = set(range(first, last + 1))
+            in_range = [frame for frame in frames if frame in wanted]
+            if not in_range:
+                raise ValidationError(
+                    f"No frames of cut range {first}-{last} on disk (on disk {disk_range})."
+                )
+            missing = len(wanted) - len(in_range)
+            if missing:
+                warnings.append(
+                    f"Cut range {first}-{last}: {missing} frame(s) missing on disk "
+                    f"(on disk {disk_range})."
+                )
+            shot["frames_on_disk"] = in_range
+            return warnings
+
         if first is None or last is None:
             warnings.append(f"No frame range on version; delivered {disk_range}.")
         else:
@@ -351,7 +379,7 @@ class DeliveryModel:
 
     # -------------------------------------------------------------- delivery
     def deliver_shot(self, shot: dict, progress_callback) -> None:
-        """Hard-links the frames found on disk to the delivery folder.
+        """Hard-links the frames to deliver (cut range if set) to the delivery folder.
 
         Args:
             shot: Shot information dict (validated, so it has frames_on_disk)
@@ -400,6 +428,11 @@ class DeliveryModel:
             self.shotgrid_connection.update(
                 "Shot", shot["id"], {"sg_status_list": delivered_status}
             )
+
+
+def _valid_range(first, last) -> bool:
+    """True when both frames are filled in and first <= last."""
+    return isinstance(first, int) and isinstance(last, int) and first <= last
 
 
 def _local_path(publish: dict) -> str:

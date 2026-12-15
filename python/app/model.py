@@ -44,7 +44,10 @@ class ValidationError(Exception):
 
 
 class AlreadyDelivered(Exception):
-    """Gets raised when this version is already in the delivery folder."""
+    """Gets raised when this version is already in the delivery folder.
+
+    The argument is the folder it was found in (e.g. '261209_returns').
+    """
 
 
 def _natural_key(text: str) -> list:
@@ -68,6 +71,110 @@ class DeliveryModel:
         self.shotgrid_connection = app.shotgun
         self.logger = logger
         self.shots = []
+        self.day_folder = self.get_day_folder_name()
+
+    # ------------------------------------------------------------ day folder
+    def get_day_folder_name(self, when=None) -> str:
+        """Name of the folder for this delivery day, e.g. '261215_returns'.
+
+        Uses the day_folder_format setting (strftime). Empty = no day folder.
+        """
+        fmt = self._app.get_setting("day_folder_format")
+        if fmt is None:
+            fmt = "%y%m%d_returns"
+        return (when or datetime.now()).strftime(fmt) if fmt else ""
+
+    def find_existing_delivery(self, root: Path, folder_name: str, first_file: str):
+        """Looks for this version in the delivery root and in every day folder.
+
+        Returns the name of the folder it was found in, or None.
+        """
+        candidates = [root / folder_name]
+        if root.is_dir():
+            candidates += [
+                Path(entry.path) / folder_name
+                for entry in os.scandir(root)
+                if entry.is_dir() and entry.name != folder_name
+            ]
+        for folder in candidates:
+            if (folder / first_file).exists():
+                return folder.parent.name if folder.parent != root else "the delivery folder"
+        return None
+
+    # ------------------------------------------------------ delivery history
+    def attach_delivery_history(self, shots: list) -> None:
+        """Adds 'last_delivered' and 'new_since_delivery' to every shot.
+
+        Looks in the delivery folder: in every day folder (e.g. 261209_returns)
+        and in shot folders straight in the delivery folder (older deliveries).
+        """
+        template = self._app.get_template("delivery_sequence")
+        fmt = self._app.get_setting("day_folder_format")
+        if fmt is None:
+            fmt = "%y%m%d_returns"
+        sentinel = 987654321
+
+        patterns = []  # (shot, compiled regex for its folder name)
+        root = None
+        for shot in shots:
+            shot["last_delivered"] = None
+            shot["new_since_delivery"] = False
+            try:
+                path = Path(template.apply_fields({
+                    "Projectcode": shot["project_code"],
+                    "Sequence": shot["sequence"],
+                    "Shot": shot["shot"],
+                    "version": sentinel,
+                }))
+            except Exception:
+                continue
+            root = root or path.parent.parent
+            name = re.escape(path.parent.name).replace(str(sentinel), r"(\d+)")
+            patterns.append((shot, re.compile("^" + name + "$", re.IGNORECASE)))
+        if root is None or not root.is_dir():
+            return
+
+        def day_of(folder_name, path):
+            try:
+                return datetime.strptime(folder_name, fmt) if fmt else None
+            except ValueError:
+                pass
+            try:
+                return datetime.fromtimestamp(os.path.getmtime(path))
+            except OSError:
+                return None
+
+        # (folder name, date, where) for every delivered shot folder
+        found = []
+        for entry in os.scandir(root):
+            if not entry.is_dir():
+                continue
+            if any(rx.match(entry.name) for _, rx in patterns):
+                found.append((entry.name, day_of("", entry.path), "delivery folder"))
+                continue
+            day = day_of(entry.name, entry.path)
+            try:
+                for sub in os.scandir(entry.path):
+                    if sub.is_dir():
+                        found.append((sub.name, day, entry.name))
+            except OSError:
+                continue
+
+        for shot, rx in patterns:
+            hits = []
+            for name, day, where in found:
+                match = rx.match(name)
+                if match:
+                    hits.append((day or datetime.min, int(match.group(1)), where))
+            if not hits:
+                continue
+            day, version, where = max(hits)
+            shot["last_delivered"] = {"date": day, "version": version, "where": where}
+            delivered_max = max(v for _, v, _ in hits)
+            shot["new_since_delivery"] = bool(
+                shot["version_number"] and shot["version_number"] > delivered_max
+            )
+            shot["delivered_max_version"] = delivered_max
 
     # ------------------------------------------------------------------ misc
     def get_delivery_folder(self) -> str:
@@ -94,7 +201,9 @@ class DeliveryModel:
         Returns:
             Path of the report.
         """
-        path = Path(self.get_delivery_folder()) / "delivery_report.txt"
+        folder = Path(self.get_delivery_folder()) / self.day_folder
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / "delivery_report.txt"
         labels = {"error": "ERROR", "warning": "WARNING", "ok": "OK"}
         order = {"error": 0, "warning": 1, "ok": 2}
         counts = {level: sum(1 for _, l, _ in results if l == level) for level in order}
@@ -396,8 +505,11 @@ class DeliveryModel:
             "version": shot["version_number"],
         }
 
-        delivery_path = Path(delivery_template.apply_fields(template_fields))
-        delivery_path.parent.mkdir(parents=True, exist_ok=True)
+        template_path = Path(delivery_template.apply_fields(template_fields))
+        # Put the shot folder inside today's day folder:
+        # <delivery>/<shot folder>/<file>  ->  <delivery>/261215_returns/<shot folder>/<file>
+        root = template_path.parent.parent
+        delivery_path = root / self.day_folder / template_path.parent.name / template_path.name
 
         source = Path(shot["sequence_path"])
         source_pattern = re.compile(r"%0?(\d*)d|#+")
@@ -412,10 +524,15 @@ class DeliveryModel:
             for frame in frames
         ]
 
-        # Leave an existing delivery of this version alone.
-        if any(target.exists() for _, target in pairs):
-            raise AlreadyDelivered()
+        # Leave an existing delivery of this version alone, on any day.
+        if frames:
+            found = self.find_existing_delivery(
+                root, template_path.parent.name, delivery_path.name % frames[0]
+            )
+            if found or any(target.exists() for _, target in pairs):
+                raise AlreadyDelivered(found or self.day_folder)
 
+        delivery_path.parent.mkdir(parents=True, exist_ok=True)
         for index, (publish_file, delivery_file) in enumerate(pairs, 1):
             os.link(publish_file, delivery_file)
             progress_callback(shot["id"], index, len(frames))
@@ -508,7 +625,12 @@ class LoadShotsThread(QtCore.QThread):
 
     def run(self):
         try:
-            self.loading_shots_successful.emit(self.model.get_all_shots())
+            shots = self.model.get_all_shots()
+            try:
+                self.model.attach_delivery_history(shots)
+            except Exception:
+                self.model.logger.exception("Could not read the delivery history.")
+            self.loading_shots_successful.emit(shots)
         except Exception as error:
             self.model.logger.exception("Loading shots failed.")
             self.loading_shots_failed.emit(str(error))
@@ -535,6 +657,8 @@ class ExportShotsThread(QtCore.QThread):
     def run(self):
         delivered, warned, failed = 0, 0, 0
         results = []  # (shot, level, message) for the report
+        # One day folder per delivery run, even if it runs past midnight.
+        self.model.day_folder = self.model.get_day_folder_name()
 
         def report(shot, level, text):
             results.append((shot, level, text))
@@ -550,6 +674,12 @@ class ExportShotsThread(QtCore.QThread):
                 self.shot_message.emit(shot["id"], "Delivering...")
                 self.model.deliver_shot(shot, self.shot_progress.emit)
                 delivered += 1
+                shot["last_delivered"] = {
+                    "date": datetime.now(),
+                    "version": shot["version_number"],
+                    "where": self.model.day_folder,
+                }
+                shot["new_since_delivery"] = False
                 if shot["note"]:
                     # Delivered, but not the latest version: red so it stands out.
                     warned += 1
@@ -563,9 +693,10 @@ class ExportShotsThread(QtCore.QThread):
                     report(shot, "warning", text)
                 else:
                     report(shot, "ok", "Delivered.")
-            except AlreadyDelivered:
-                self.model.logger.info(f"{label}: already in delivery folder, skipped.")
-                report(shot, "ok", "Already in delivery folder, not copied again.")
+            except AlreadyDelivered as found:
+                where = str(found) or "delivery folder"
+                self.model.logger.info(f"{label}: already delivered in {where}, skipped.")
+                report(shot, "ok", f"Already delivered in {where}, not copied again.")
             except ValidationError as error:
                 self.model.logger.error(f"{label}: {error}")
                 report(shot, "error", str(error))

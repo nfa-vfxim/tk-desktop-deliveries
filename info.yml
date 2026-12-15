@@ -35,6 +35,14 @@ configuration:
     default_value: "primary"
     description: "Default roots to get to get project location on disk."
 
+  day_folder_format:
+    type: str
+    default_value: "%y%m%d_returns"
+    description: >
+      Every delivery run goes into a folder for that day inside the delivery
+      folder, named with this strftime pattern (default: 261215_returns).
+      Leave empty to deliver straight into the delivery folder.
+
   preselect_status:
     type: str
     default_value: "rfd"

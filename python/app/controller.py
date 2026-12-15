@@ -185,6 +185,8 @@ class DeliveryController(QtWidgets.QWidget):
 
     def export_finished(self, delivered: int, warned: int, failed: int):
         self.view.set_busy(False)
+        for shot_id in list(self.view.shot_items):
+            self.view.update_delivery_info(shot_id)
         text = f"Delivered {delivered} shot(s)."
         if warned:
             text += f" {warned} with warnings."
@@ -192,5 +194,5 @@ class DeliveryController(QtWidgets.QWidget):
             text += f" {failed} failed."
         report = self.export_thread.report_path if self.export_thread else None
         if report:
-            text += " Report: delivery_report.txt in the delivery folder."
+            text += f" Report: {self.model.day_folder}/delivery_report.txt."
         self.view.status_label.setText(text)

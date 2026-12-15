@@ -34,10 +34,11 @@ SCRIPT_LOCATION: Path = Path(__file__).parent
 COLOR_OK = "#8BFF3E"
 COLOR_ERROR = "#FF3E3E"
 COLOR_WARNING = "#FFC83E"
+COLOR_NEW = "#6FB6FF"
 COLOR_MUTED = "#888888"
 
-COL_SHOT, COL_STATUS, COL_VERSION, COL_FRAMES, COL_RESULT = range(5)
-NUM_COLUMNS = 5
+COL_SHOT, COL_STATUS, COL_VERSION, COL_FRAMES, COL_DELIVERED, COL_RESULT = range(6)
+NUM_COLUMNS = 6
 
 THUMB_W, THUMB_H = 96, 54
 
@@ -68,8 +69,9 @@ class DeliveryView:
     def get_explanation_widget() -> QtWidgets.QWidget:
         label = QtWidgets.QLabel(
             "Select the shots you want to deliver. The latest version of each "
-            "selected shot is delivered to the delivery folder with the correct "
-            "naming convention. Shot statuses are not changed."
+            "selected shot is delivered to today's folder in the delivery folder "
+            "(e.g. 261215_returns) with the correct naming convention. "
+            "Shot statuses are not changed."
         )
         label.setWordWrap(True)
         return label
@@ -104,7 +106,7 @@ class DeliveryView:
     def get_tree_widget(self) -> QtWidgets.QTreeWidget:
         self.tree = QtWidgets.QTreeWidget()
         self.tree.setHeaderLabels(
-            ["Shot", "Status", "Version", "Frames", "Result"]
+            ["Shot", "Status", "Version", "Frames", "Last delivered", "Result"]
         )
         self.tree.setAlternatingRowColors(True)
         header = self.tree.header()
@@ -114,6 +116,8 @@ class DeliveryView:
         self.tree.setColumnWidth(COL_STATUS, 140)
         self.tree.setColumnWidth(COL_VERSION, 70)
         self.tree.setColumnWidth(COL_FRAMES, 110)
+        self.tree.setColumnWidth(COL_VERSION, 90)
+        self.tree.setColumnWidth(COL_DELIVERED, 130)
         return self.tree
 
     def get_loading_widget(self) -> QtWidgets.QWidget:
@@ -233,7 +237,7 @@ class DeliveryView:
         )
         version = f"v{shot['version_number']:03d}" if shot["version_number"] else "-"
         item = QtWidgets.QTreeWidgetItem(
-            parent, [shot["shot"], shot["status_name"], version, frames, ""]
+            parent, [shot["shot"], shot["status_name"], version, frames, "", ""]
         )
         item.setData(COL_SHOT, QtCore.Qt.UserRole, shot["id"])
 
@@ -257,6 +261,7 @@ class DeliveryView:
         if shot["status"]:
             item.setToolTip(COL_STATUS, shot["status"])
         self.shot_items[shot["id"]] = {"item": item, "shot": shot}
+        self.update_delivery_info(shot["id"])
         if self.show_thumbnails:
             item.setIcon(COL_SHOT, self.placeholder_icon())
 
@@ -331,6 +336,40 @@ class DeliveryView:
                 any_visible = any_visible or visible
             sequence_item.setHidden(not any_visible)
 
+    def update_delivery_info(self, shot_id: int) -> None:
+        """Fills 'Last delivered' and marks a version newer than the last delivery."""
+        refs = self.shot_items.get(shot_id)
+        if not refs:
+            return
+        item, shot = refs["item"], refs["shot"]
+        version = f"v{shot['version_number']:03d}" if shot["version_number"] else "-"
+        last = shot.get("last_delivered")
+        blocked = shot["load_error"] or shot["blocked"]
+
+        if not last:
+            item.setText(COL_DELIVERED, "Never")
+            item.setToolTip(COL_DELIVERED, "This shot hasn't been delivered yet.")
+            item.setForeground(COL_DELIVERED, _brush(COLOR_MUTED))
+        else:
+            when = _format_day(last["date"])
+            item.setText(COL_DELIVERED, f"{when} · v{last['version']:03d}")
+            item.setToolTip(COL_DELIVERED, f"Last delivered: v{last['version']:03d} in {last['where']}")
+            item.setForeground(COL_DELIVERED, _brush(COLOR_MUTED) if blocked else QtGui.QBrush())
+
+        if shot.get("new_since_delivery") and not blocked:
+            item.setText(COL_VERSION, f"{version}  NEW")
+            item.setForeground(COL_VERSION, _brush(COLOR_NEW))
+            item.setToolTip(
+                COL_VERSION,
+                f"New comp publish since the last delivery "
+                f"(delivered up to v{shot['delivered_max_version']:03d}).",
+            )
+        else:
+            item.setText(COL_VERSION, version)
+            if not blocked:
+                item.setForeground(COL_VERSION, QtGui.QBrush())
+                item.setToolTip(COL_VERSION, shot.get("version_name") or "")
+
     def set_shot_message(self, shot_id: int, message: str, level: str = "ok") -> None:
         """Sets the Result text. level: 'ok' (green), 'warning' (yellow), 'error' (red)."""
         refs = self.shot_items.get(shot_id)
@@ -363,6 +402,21 @@ class DeliveryView:
             self.select_none_button,
         ):
             widget.setEnabled(not busy)
+
+
+def _format_day(day) -> str:
+    """'Today', 'Yesterday', '9 Dec' or '9 Dec 2025'."""
+    from datetime import datetime, timedelta
+
+    if not day or day == datetime.min:
+        return "?"
+    today = datetime.now().date()
+    if day.date() == today:
+        return "Today"
+    if day.date() == today - timedelta(days=1):
+        return "Yesterday"
+    text = f"{day.day} {day:%b}"
+    return text if day.year == today.year else f"{text} {day.year}"
 
 
 def _brush(color: str):
